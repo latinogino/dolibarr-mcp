@@ -536,6 +536,14 @@ class DolibarrClient:
         payload.setdefault("status", payload.get("status", 1))
         payload.setdefault("country_id", payload.get("country_id", 1))
 
+        # Let Dolibarr generate third-party codes ("auto"): numbering modules
+        # that require them otherwise reject the creation with HTTP 500
+        # "ErrorCustomerCodeRequired" / "ErrorSupplierCodeRequired".
+        if payload.get("client"):
+            payload.setdefault("code_client", "auto")
+        if payload.get("fournisseur"):
+            payload.setdefault("code_fournisseur", "auto")
+
         result = await self.request("POST", "thirdparties", data=payload)
         return self._extract_identifier(result)
 
