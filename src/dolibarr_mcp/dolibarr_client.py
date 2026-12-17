@@ -1,10 +1,14 @@
 """Professional Dolibarr API client with comprehensive CRUD operations."""
 
 import asyncio
+import fnmatch
 import json
 import logging
+import os
+import posixpath
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 from uuid import uuid4
 
 import aiohttp
@@ -42,6 +46,16 @@ class DolibarrClient:
         self.ref_autogen_prefix = getattr(config, "ref_autogen_prefix", "AUTO")
         self.max_retries = getattr(config, "max_retries", 2)
         self.retry_backoff_seconds = getattr(config, "retry_backoff_seconds", 0.5)
+
+        # Optional write guard and write journal
+        self.write_deny_routes = self._csv_setting(config, "mcp_write_deny_routes")
+        self.write_deny_fields = set(self._csv_setting(config, "mcp_write_deny_fields"))
+        log_path = getattr(config, "mcp_write_log", "")
+        self.write_log_path = (
+            os.path.expandvars(os.path.expanduser(log_path.strip()))
+            if isinstance(log_path, str) and log_path.strip()
+            else ""
+        )
         
         # Configure timeout
         self.timeout = ClientTimeout(total=30, connect=10)
@@ -103,8 +117,130 @@ class DolibarrClient:
         params: Optional[Dict] = None,
         data: Optional[Dict] = None
     ) -> Dict[str, Any]:
-        """Public helper retained for compatibility with legacy integrations and tests."""
-        return await self._make_request(method, endpoint, params=params, data=data)
+        """Single entry point for every Dolibarr call.
+
+        Writes (any method but GET) first go through the optional write guard
+        (MCP_WRITE_DENY_ROUTES / MCP_WRITE_DENY_FIELDS) and are recorded in the
+        optional write journal (MCP_WRITE_LOG).
+        """
+        verb = (method or "").upper()
+        if verb == "GET":
+            return await self._make_request(method, endpoint, params=params, data=data)
+
+        route = self._normalize_route(endpoint)
+        reason = self._write_guard_reason(route, data)
+        if reason:
+            self._journal_write(verb, route, data, "blocked", reason=reason)
+            raise DolibarrAPIError(
+                message=reason,
+                status_code=403,
+                response_data={
+                    "error": "Forbidden by MCP write guard",
+                    "status": 403,
+                    "message": reason,
+                    "route": route,
+                },
+            )
+        try:
+            result = await self._make_request(method, endpoint, params=params, data=data)
+        except DolibarrAPIError as exc:
+            self._journal_write(verb, route, data, "error", status=exc.status_code)
+            raise
+        except Exception:
+            self._journal_write(verb, route, data, "error")
+            raise
+        result_id = result if isinstance(result, int) or (isinstance(result, str) and result.isdigit()) else None
+        self._journal_write(verb, route, data, "ok", result_id=result_id)
+        return result
+
+    # ------------------------------------------------------------------
+    # Write guard and journal helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _csv_setting(config: Any, name: str) -> List[str]:
+        """Read a comma-separated setting as a lower-cased list (robust to mocks)."""
+        value = getattr(config, name, "")
+        if not isinstance(value, str):
+            return []
+        return [item.strip().lower() for item in value.split(",") if item.strip()]
+
+    @staticmethod
+    def _normalize_route(endpoint: str) -> str:
+        """Route as Dolibarr will resolve it: decoded, without query, dot segments collapsed."""
+        route = str(endpoint or "")
+        for _ in range(3):
+            decoded = unquote(route)
+            if decoded == route:
+                break
+            route = decoded
+        route = route.split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
+        route = posixpath.normpath("/" + route.lstrip("/")).lstrip("/")
+        return route.lower()
+
+    def _denied_fields(self, data: Any) -> List[str]:
+        """Names of denied fields found anywhere in a write payload."""
+        found: List[str] = []
+
+        def walk(obj: Any) -> None:
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    if str(key).lower() in self.write_deny_fields:
+                        found.append(str(key))
+                    walk(value)
+            elif isinstance(obj, list):
+                for value in obj:
+                    walk(value)
+
+        if self.write_deny_fields:
+            walk(data)
+        return sorted(set(found))
+
+    def _write_guard_reason(self, route: str, data: Any) -> Optional[str]:
+        """Return why a write must be refused, or None when it is allowed."""
+        for pattern in self.write_deny_routes:
+            if fnmatch.fnmatchcase(route, pattern):
+                return f"Write to '{route}' is blocked by MCP_WRITE_DENY_ROUTES ({pattern})"
+        fields = self._denied_fields(data)
+        if fields:
+            return f"Write to '{route}' is blocked by MCP_WRITE_DENY_FIELDS: {', '.join(fields)}"
+        return None
+
+    @staticmethod
+    def _field_names(data: Any) -> List[str]:
+        """Field names of a payload (extrafields as array_options.<name>), never values."""
+        if not isinstance(data, dict):
+            return []
+        names: List[str] = []
+        for key, value in data.items():
+            if key == "array_options" and isinstance(value, dict):
+                names.extend(f"array_options.{extra}" for extra in value)
+            else:
+                names.append(str(key))
+        return sorted(names)
+
+    def _journal_write(self, method: str, route: str, data: Any, outcome: str, **extra: Any) -> None:
+        """Append one JSON line per write to MCP_WRITE_LOG (best effort)."""
+        if not self.write_log_path:
+            return
+        entry = {
+            "ts": self._now_iso(),
+            "method": method,
+            "route": route,
+            "fields": self._field_names(data),
+            "outcome": outcome,
+        }
+        entry.update({k: v for k, v in extra.items() if v is not None})
+        try:
+            folder = os.path.dirname(self.write_log_path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            if os.path.exists(self.write_log_path) and os.path.getsize(self.write_log_path) > 5 * 1024 * 1024:
+                os.replace(self.write_log_path, self.write_log_path + ".1")
+            with open(self.write_log_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            self.logger.warning("Write journal unavailable (%s): %s", self.write_log_path, exc)
 
     def _build_url(self, endpoint: str) -> str:
         """Build full API URL."""
